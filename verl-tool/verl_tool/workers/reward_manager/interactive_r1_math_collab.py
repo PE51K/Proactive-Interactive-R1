@@ -16,14 +16,10 @@ from verl.workers.reward_manager.registry import register
 from .reward_score import _default_compute_score
 from collections import defaultdict
 from pathlib import Path
-# from math_verify import LatexExtractionConfig, parse, verify
-# from latex2sympy2_extended import NormalizationConfig
 from .math_utils import extract_answer, grade_answer_sympy, grade_answer_mathd
 from .metrics.helpfulness import HelpfullnessMetric
 
-# Global locks to ensure thread safety for file I/O and printing
-FILE_LOCK = threading.Lock()
-f = threading.Lock()
+# Global lock to keep concurrent debug printing readable
 PRINT_LOCK = threading.Lock()
 
 def _count_asking_tags(text):
@@ -71,11 +67,9 @@ def compute_score(solution_str, ground_truth, base_score = 0.5):
         model_output = solution_str.split("<｜Assistant｜>")[-1].split("</think>")[1]
 
     else:
-        # model_output = solution_str.split("<｜Assistant｜>")[-1]
         model_output = ""
         model_think = ""
     answer = extract_answer(model_output)
-    # answer = _parse_answer(solution_str)
     open_count, close_count = _count_asking_tags(model_think)
 
     do_print = random.randint(1, 64) == 1
@@ -100,7 +94,6 @@ def compute_score(solution_str, ground_truth, base_score = 0.5):
     else:
         # Handle both dict and list ground truth formats
         target_answer = extract_answer(ground_truth['target'])
-        target_aquestion = ground_truth['insufficient_question']
         single_turn_prompt_raw = ground_truth['single_turn_prompt_raw']
         target_answer_is_correct = grade_answer_mathd(answer, target_answer) or grade_answer_sympy(answer, target_answer)
         judge, qa_pairs = _extract_qa_pairs(model_think)
@@ -109,20 +102,8 @@ def compute_score(solution_str, ground_truth, base_score = 0.5):
             if open_count > 0 or close_count > 0:
                 eff_reward = (5 - open_count) / (5 - 1)
                 if judge and open_count == close_count:
-                    eff_reward = (5 - open_count) / (5 - 1)
-                    # eff_reward = (5 - open_count) / 5
-                    # 1 -> 4/4 
-                    # 0 -> 0 -> 1
-                    # eff = (5 - open_count) / 5
-                    # 0 -> 5 - 0 / 5 -> 0
-                    # 1 -> 5 - 1 / 5 -> 4/5
-                    # 2 -> 5 - 2 / 5 -> 3/5
-                    # 5 -> 5- 5 /5 -> 0
-                    
                     helpful_reward = []
-
                     futures = []
-                    # Keep the internal thread pool as requested, logic unchanged
                     with ThreadPoolExecutor(max_workers=8) as executor:
                         for i, (current_asking, current_response) in enumerate(qa_pairs):
 
@@ -142,7 +123,6 @@ def compute_score(solution_str, ground_truth, base_score = 0.5):
                             results[i] = futures[i].result()  # 不用 as_completed
                         helpful_reward = results
 
-                    # return base_score + (base_score * np.mean(helpful_reward) * eff_reward)
                     return base_score, helpful_reward, eff_reward
                 else:
                     return base_score, 1.0, eff_reward
@@ -172,9 +152,6 @@ class InteractiveR1MathRewardManager:
         self.step = None
         self.run_id = run_id
         self.reward_max_workers = int(os.getenv('REWARD_MAX_WORKERS', 64))
-        
-        # 预热
-        # get_helpfulness_metric()
 
     def _setup_record_dir(self, data):
         if not hasattr(self, 'record_dir'):
@@ -238,18 +215,11 @@ class InteractiveR1MathRewardManager:
                 data_source = data_item.non_tensor_batch.get('data_source', 'unknown')
 
                 # 调用计算函数
-                # calculated_score = compute_score(
-                #     solution_str=sequences_str, 
-                #     ground_truth=ground_truth, 
-                # )
                 base_score, helpfulness_score, efficiency_score = compute_score(
                     solution_str=sequences_str,
-                    ground_truth=ground_truth, 
+                    ground_truth=ground_truth,
                 )
-                # if helpfulness_score != 0.0 and not isinstance(helpfulness_score, list):
-                #     helpfulness_score = np.array(helpfulness_score)
                 calculated_score = base_score + (base_score * np.mean(helpfulness_score) * efficiency_score)
-                # calculated_score = base_score + (base_score * (np.mean(helpfulness_score) + efficiency_score))
 
                 record = {
                     'id': data_item.non_tensor_batch['extra_info']['id'] if 'id' in data_item.non_tensor_batch['extra_info'] else None,
@@ -277,8 +247,7 @@ class InteractiveR1MathRewardManager:
                 return i, 0.0, 1, None
 
         # --- 并行执行 ---
-        # 这里的 max_workers 设置为 32 或 64
-        with ThreadPoolExecutor(max_workers=64) as executor:
+        with ThreadPoolExecutor(max_workers=self.reward_max_workers) as executor:
             # 提交任务
             futures = [executor.submit(process_item, i, data[i]) for i in range(batch_size)]
             
@@ -307,8 +276,7 @@ class InteractiveR1MathRewardManager:
             reward_tensor[i, idx_pos] = score
             
             # 2. 填充 extra_info (必须有序！)
-            # 修复了 KeyError: 'score'
-            reward_extra_info['score'].append(score) 
+            reward_extra_info['score'].append(score)
             
             if score > 0:
                 reward_extra_info['correct_response_length'].append(valid_len)

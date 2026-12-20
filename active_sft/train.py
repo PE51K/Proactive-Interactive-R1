@@ -12,8 +12,12 @@ loop on transformers' Trainer:
   (<asking>, </asking>, <response>, </response>, <answer>, </answer>) via PEFT's trainable_token_indices";
   add_tokens of the yaml adds the 8 tags to the tokenizer, and resize_vocab grows the embedding only when the
   tokenizer outgrows it (LLaMA-Factory's resize_embedding_layer): Qwen3.5-4B has 248,320 rows for 248,077 tokens, so
-  the 6 new tags take rows that no token used, with their values as loaded; with tied embeddings, PEFT ties the
-  lm_head's token adapter to the embedding's;
+  the 6 new tags take rows that no token used. Those rows hold one value in Qwen3.5-4B (largest difference 0.00012),
+  and with tied embeddings a tag's row both reads and writes it, so the 6 tags started equal and stayed at a cosine
+  of 0.994 to 0.999 after 375 updates at 1e-5: the trained model wrote </asking> where <asking> belongs.
+  --tag_init subword_mean starts each tag's row at the mean of the rows of its sub-words (for <asking>: "<",
+  "asking", ">"); --tag_init loaded keeps the rows as loaded, as the code does. With tied embeddings, PEFT ties
+  the lm_head's token adapter to the embedding's;
 - training_data, to_be: "Unchanged": the first --max_samples (max_samples: 4000) traces of
   Reasoning-While-Asking-SFT-Dataset, loss on the assistant message only (train_on_prompt false), a trace above
   --cutoff_len (cutoff_len: 4096) cut by LLaMA-Factory's infer_seqlen;
@@ -69,7 +73,9 @@ def parse_args():
     p.add_argument("--peft_r", type=int, default=32)
     p.add_argument("--peft_alpha", type=int, default=16)
     p.add_argument("--target_modules", default="q_proj,k_proj,v_proj,o_proj,gate_proj,up_proj,down_proj")
-    p.add_argument("--save_strategy", default="epoch", help="epoch saves the 3 checkpoints that validation compares")
+    p.add_argument("--tag_init", choices=["subword_mean", "loaded"], default="subword_mean",
+                   help="the starting rows of the new tags: the mean of their sub-words' rows, or the rows as loaded")
+    p.add_argument("--save_strategy", default="epoch", help="epoch saves one checkpoint per epoch")
     p.add_argument("--max_steps", type=int, default=-1, help="stop after this many updates, for a smoke test")
     p.add_argument("--output_dir", required=True)
     return p.parse_args()
@@ -113,11 +119,14 @@ def encode(row: Dict[str, Any], tok, cutoff_len: int) -> Dict[str, List[int]]:
     return {"input_ids": prompt[:s] + target[:t], "attention_mask": [1] * (s + t), "labels": [-100] * s + target[:t]}
 
 
-def add_tags(model, tok) -> List[int]:
+def add_tags(model, tok, tag_init: str = "subword_mean") -> List[int]:
     """LLaMA-Factory's add_tokens with resize_vocab; returns the ids of the tags that the tokenizer lacked."""
     known = set(tok.get_vocab())
+    new_tags = [t for t in TAGS if t not in known]
+    # the sub-words of each new tag under the tokenizer as loaded, before the tag becomes one token
+    pieces = {t: tok(t, add_special_tokens=False)["input_ids"] for t in new_tags}
     tok.add_tokens(TAGS, special_tokens=False)
-    new_ids = [tok.convert_tokens_to_ids(t) for t in TAGS if t not in known]
+    new_ids = [tok.convert_tokens_to_ids(t) for t in new_tags]
     rows = model.get_input_embeddings().weight.shape[0]
     if len(tok) > rows:
         # resize_embedding_layer: new rows at a noisy mean of the old ones
@@ -127,7 +136,26 @@ def add_tags(model, tok) -> List[int]:
             with torch.no_grad():
                 noise = torch.randn_like(w[-new:]) / math.sqrt(w.shape[1])
                 w[-new:] = w[:-new].mean(dim=0, keepdim=True) + noise
+    elif tag_init == "subword_mean":
+        # PEFT's trainable_token_indices copies these rows as the starting values of the trained ones
+        weights = {w.data_ptr(): w for w in (model.get_input_embeddings().weight, model.get_output_embeddings().weight)}
+        for w in weights.values():
+            with torch.no_grad():
+                for t, i in zip(new_tags, new_ids):
+                    w[i] = w[pieces[t]].float().mean(dim=0).to(w.dtype)
+        print("tag sub-words: " + "; ".join(f"{t} = {tok.convert_ids_to_tokens(pieces[t])}" for t in new_tags))
     return new_ids
+
+
+def tag_row_report(rows: torch.Tensor) -> Dict[str, Any]:
+    """The norms of the tags' rows and the cosine between each pair; rows at a cosine near 1 give their tags
+    near-equal logits."""
+    rows = rows.detach().float().cpu()
+    unit = F.normalize(rows, dim=1)
+    cos = unit @ unit.T
+    off = cos[~torch.eye(len(rows), dtype=torch.bool)]
+    return {"norms": [round(v, 4) for v in rows.norm(dim=1).tolist()],
+            "cosine_min": round(off.min().item(), 4), "cosine_max": round(off.max().item(), 4)}
 
 
 # --------------------------------------------------------------------------- #
@@ -173,8 +201,11 @@ def main():
     os.makedirs(args.output_dir, exist_ok=True)
     tok = AutoTokenizer.from_pretrained(args.model)
     model = AutoModelForCausalLM.from_pretrained(args.model, dtype=torch.bfloat16, device_map={"": 0})
-    new_ids = add_tags(model, tok)
+    new_ids = add_tags(model, tok, args.tag_init)
     print(f"new tag ids {new_ids}; tokenizer {len(tok)}, embedding rows {model.get_input_embeddings().weight.shape[0]}")
+    tag_rows = {"tag_init": args.tag_init, "tag_ids": new_ids,
+                "start": tag_row_report(model.get_input_embeddings().weight[new_ids])}
+    print(f"tag rows at the start: {tag_rows['start']}")
 
     lora_cfg = LoraConfig(
         r=args.peft_r,
@@ -230,6 +261,12 @@ def main():
         callbacks=[JsonlLog(os.path.join(args.output_dir, "train_log.jsonl"))],
     )
     trainer.train()
+    trained = [p for n, p in model.named_parameters() if "trainable_tokens_delta" in n]
+    if len(trained) == 1:
+        tag_rows["end"] = tag_row_report(trained[0])
+        print(f"tag rows at the end: {tag_rows['end']}")
+    with open(os.path.join(args.output_dir, "tag_rows.json"), "w") as f:
+        json.dump(tag_rows, f, indent=2)
     if args.save_strategy == "no" or args.max_steps > 0:
         trainer.save_model(os.path.join(args.output_dir, f"checkpoint-{trainer.state.global_step}"))
 

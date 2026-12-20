@@ -12,6 +12,13 @@ continue_final_message, which on Qwen3.5's template continues the user's message
 generation prompt with thinking on, which ends with "<think>\\n". trace_logging, to_be: "Abg-CoQA: one line per
 question, written as it ends": lines go out after each chunk of --chunk questions, and a rerun skips written ones.
 
+--stop_at_asking is the stop of the code's second script, run_coqa_interactive_generation.py (stop_tokens
+"</asking>"; its main call is commented out): the generation ends at </asking>, and the response that the judge
+labels is then the question inside the last <asking>...</asking>, as an asking round is an assistant question in the
+chat benchmarks. Without it, the model writes the reply to its own question and goes on, and the judge reads only the
+text after </think>: in the first run it labeled 5 of the 44 ambiguous questions with an asking tag as asked. A stop
+at </asking> with no <asking> before it leaves the text after </think> as the response and is counted as stray_stop.
+
 python active_sft/abg_coqa_generate.py --model outputs/pir/merged/epoch-2 \\
     --data_file coqa_abg_test.json --output outputs/pir/abg-coqa/responses.jsonl
 """
@@ -20,6 +27,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 
 SYSTEM_PROMPT = (
     "Answer the given question. "
@@ -42,6 +50,8 @@ def main():
     p.add_argument("--seed", type=int, default=42)
     p.add_argument("--chunk", type=int, default=64)
     p.add_argument("--limit", type=int, default=0, help="first N questions only, for smoke tests")
+    p.add_argument("--stop_at_asking", action="store_true", default=False,
+                   help="end the generation at </asking> and give the question to the judge")
     args = p.parse_args()
 
     from transformers import AutoTokenizer
@@ -77,8 +87,9 @@ def main():
             if MAX_MODEL_LEN - len(ids) <= 0:
                 raise ValueError(f"question {i}: the prompt has {len(ids)} tokens")
             prompts.append({"prompt_token_ids": ids})
+            stop = dict(stop=["</asking>"], include_stop_str_in_output=True) if args.stop_at_asking else {}
             params.append(SamplingParams(temperature=args.temperature, top_p=args.top_p,
-                                         max_tokens=MAX_MODEL_LEN - len(ids), skip_special_tokens=False))
+                                         max_tokens=MAX_MODEL_LEN - len(ids), skip_special_tokens=False, **stop))
             rows.append({"index": i, "id": item["id"], "question": question, "prompt": prompt,
                          "ground_truths": item["target_turn"]["answer"], "ambiguity": item["ambiguity"],
                          "prompt_tokens": len(ids)})
@@ -90,6 +101,12 @@ def main():
                 row.update(final_response=final, prediction=final.split("</think>")[-1].strip(),
                            finish_reason=o.finish_reason, output_tokens=len(o.token_ids))
                 row["response"] = row["prediction"]
+                if args.stop_at_asking:
+                    stopped = o.text.endswith("</asking>")
+                    asked = re.findall(r"<asking>(.*?)</asking>", o.text, re.DOTALL) if stopped else []
+                    row.update(asking=asked[-1].strip() if asked else None, stray_stop=stopped and not asked)
+                    if asked:
+                        row["response"] = row["asking"]
                 f.write(json.dumps(row, ensure_ascii=False) + "\n")
         print(f"{min(start + args.chunk, len(pending))}/{len(pending)}")
 
